@@ -40,7 +40,7 @@ RATIO_CONF = {
 
 
 # ---------------- 网络 ----------------
-def http_get(url, referer=None, timeout=20, retries=3):
+def http_get(url, referer=None, timeout=20, retries=4):
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     if referer:
         headers["Referer"] = referer
@@ -52,7 +52,7 @@ def http_get(url, referer=None, timeout=20, retries=3):
                 return resp.read().decode("utf-8", "ignore")
         except Exception as e:
             last_err = e
-            time.sleep(1.0 * (i + 1))
+            time.sleep(2.0 * (i + 1))
     raise last_err
 
 
@@ -75,19 +75,28 @@ def fetch_kline():
 
 # ---------------- 东财K线（用于比值） ----------------
 def em_kline(secid, n=1700):
-    url = ("https://push2his.eastmoney.com/api/qt/stock/kline/get"
-           f"?secid={secid}&fields1=f1,f2,f3,f4,f5,f6"
-           "&fields2=f51,f52,f53,f54,f55,f56,f57,f58"
-           f"&klt=101&fqt=0&beg=0&end=20500101&lmt={n}")
-    j = json.loads(http_get(url, referer="https://quote.eastmoney.com/"))
-    data = j.get("data") or {}
-    klines = data.get("klines") or []
-    rows = []
-    for k in klines:
-        p = k.split(",")
-        rows.append((p[0], float(p[2])))  # (date, close)
-    rows.sort(key=lambda x: x[0])
-    return rows
+    hosts = ["push2his.eastmoney.com", "push2delay.eastmoney.com", "push2.eastmoney.com"]
+    last_err = None
+    for host in hosts:
+        url = (f"https://{host}/api/qt/stock/kline/get"
+               f"?secid={secid}&fields1=f1,f2,f3,f4,f5,f6"
+               "&fields2=f51,f52,f53,f54,f55,f56,f57,f58"
+               f"&klt=101&fqt=0&beg=0&end=20500101&lmt={n}")
+        try:
+            j = json.loads(http_get(url, referer="https://quote.eastmoney.com/"))
+            data = j.get("data") or {}
+            klines = data.get("klines") or []
+            if not klines:
+                raise Exception("empty klines")
+            rows = []
+            for k in klines:
+                p = k.split(",")
+                rows.append((p[0], float(p[2])))  # (date, close)
+            rows.sort(key=lambda x: x[0])
+            return rows
+        except Exception as e:
+            last_err = e
+    raise last_err
 
 
 def sina_kline(symbol, n=1600):

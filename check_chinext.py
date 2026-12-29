@@ -1,44 +1,62 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-创业板指(399006) 企稳回升每日检测脚本
-数据源：腾讯K线 + 东方财富涨停/跌停池（公开免鉴权接口）
-推送：企业微信群机器人 webhook
+创业板每日信号（企稳 + 风格轮动比值）-> 企业微信群机器人推送
+数据源：腾讯K线（创业板指）+ 东方财富K线（创业板50/红利低波100）+ 东财涨跌停池
 用法：
-  WECOM_WEBHOOK=<完整webhook地址> python3 check_chinext.py   # 真实推送
-  python3 check_chinext.py                                    # dry-run，仅打印
-仅依赖标准库；涨跌家数需可选安装 akshare，缺了不影响其余信号。
+  WECOM_WEBHOOK=<webhook> python3 check_chinext.py   # 真实推送
+  python3 check_chinext.py                            # dry-run
+仅依赖标准库；涨跌家数需可选安装 akshare。
 """
 import os
 import sys
 import json
 import datetime as dt
+import time
 import urllib.request
 
-# ---------------- 配置 ----------------
 WEBHOOK = os.environ.get("WECOM_WEBHOOK", "").strip()
 
+# ---------------- 右侧企稳（创业板指 399006） ----------------
 CONF = {
     "code": "sz399006",      # 创业板指
-    "kline_count": 120,      # 拉取K线条数
-    "ma_confirm_days": 3,    # 站上MA20需连续N个交易日不回破
-    "vol_surge_mult": 1.5,   # 放量倍数（相对前5日均量）
-    "zt_healthy": 50,        # 涨停家数健康下限
-    "dt_healthy": 10,        # 跌停家数健康上限
+    "kline_count": 120,
+    "ma_confirm_days": 3,    # 站上MA20需连续N日不回破
+    "vol_surge_mult": 1.5,   # 放量倍数
+    "zt_healthy": 50,
+    "dt_healthy": 10,
+}
+
+# ---------------- 风格轮动比值（创业板50 / 红利低波100） ----------------
+RATIO_CONF = {
+    "cy50_sina": "sz399673",   # 创业板50（新浪）
+    "div_secid": "2.930955",   # 中证红利低波100（东财）
+    "hist_days": 1500,          # 分位窗口
+    "buy_low": 0.17,            # 比值<=0.17 低区（阶梯买入）
+    "switch_high": 0.28,        # 比值>=0.28 高区（换红利低波）
+    "ladders": [0.17, 0.15, 0.13],  # 阶梯买入档
+    "ladder_amount": 3.55,      # 每档金额(万)
 }
 
 
 # ---------------- 网络 ----------------
-def http_get(url, referer=None, timeout=20):
+def http_get(url, referer=None, timeout=20, retries=3):
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     if referer:
         headers["Referer"] = referer
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", "ignore")
+    last_err = None
+    for i in range(retries):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", "ignore")
+        except Exception as e:
+            last_err = e
+            time.sleep(1.0 * (i + 1))
+    raise last_err
 
 
-# ---------------- 数据获取 ----------------
+# ---------------- 腾讯K线（创业板指） ----------------
 def fetch_kline():
     code = CONF["code"]
     url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
@@ -48,20 +66,41 @@ def fetch_kline():
     raw = node.get("day") or node.get("qfqday") or []
     rows = []
     for r in raw:
-        # 格式: [date, open, close, high, low, volume]
         rows.append({
-            "date": r[0],
-            "open": float(r[1]),
-            "close": float(r[2]),
-            "high": float(r[3]),
-            "low": float(r[4]),
-            "vol": float(r[5]),
+            "date": r[0], "open": float(r[1]), "close": float(r[2]),
+            "high": float(r[3]), "low": float(r[4]), "vol": float(r[5]),
         })
     return rows
 
 
+# ---------------- 东财K线（用于比值） ----------------
+def em_kline(secid, n=1700):
+    url = ("https://push2his.eastmoney.com/api/qt/stock/kline/get"
+           f"?secid={secid}&fields1=f1,f2,f3,f4,f5,f6"
+           "&fields2=f51,f52,f53,f54,f55,f56,f57,f58"
+           f"&klt=101&fqt=0&beg=0&end=20500101&lmt={n}")
+    j = json.loads(http_get(url, referer="https://quote.eastmoney.com/"))
+    data = j.get("data") or {}
+    klines = data.get("klines") or []
+    rows = []
+    for k in klines:
+        p = k.split(",")
+        rows.append((p[0], float(p[2])))  # (date, close)
+    rows.sort(key=lambda x: x[0])
+    return rows
+
+
+def sina_kline(symbol, n=1600):
+    url = ("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
+           f"?symbol={symbol}&scale=240&ma=no&datalen={n}")
+    j = json.loads(http_get(url, referer="https://finance.sina.com.cn/"))
+    rows = [(it["day"], float(it["close"])) for it in j]
+    rows.sort(key=lambda x: x[0])
+    return rows
+
+
+# ---------------- 涨停/跌停池 ----------------
 def fetch_zt_pool(date_str):
-    """涨停池 -> (涨停数, 最高连板数)"""
     url = ("https://push2ex.eastmoney.com/getTopicZTPool"
            "?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt"
            f"&Pageindex=0&pagesize=200&sort=fbt%3Aasc&date={date_str}")
@@ -74,7 +113,6 @@ def fetch_zt_pool(date_str):
 
 
 def fetch_dt_pool(date_str):
-    """跌停池 -> 跌停数"""
     url = ("https://push2ex.eastmoney.com/getTopicDTPool"
            "?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt"
            f"&Pageindex=0&pagesize=200&sort=fund%3Aasc&date={date_str}")
@@ -85,19 +123,44 @@ def fetch_dt_pool(date_str):
 
 
 def fetch_up_down_count():
-    """涨跌家数（可选，依赖 akshare）"""
     try:
         import akshare as ak
         df = ak.stock_zh_a_spot_em()
-        up = int((df["涨跌幅"] > 0).sum())
-        down = int((df["涨跌幅"] < 0).sum())
-        flat = int((df["涨跌幅"] == 0).sum())
-        return {"up": up, "down": down, "flat": flat, "total": len(df)}
+        return {"up": int((df["涨跌幅"] > 0).sum()),
+                "down": int((df["涨跌幅"] < 0).sum()),
+                "flat": int((df["涨跌幅"] == 0).sum()),
+                "total": len(df)}
     except Exception:
         return None
 
 
-# ---------------- 指标 ----------------
+# ---------------- 风格轮动比值 ----------------
+def fetch_ratio():
+    cy = sina_kline(RATIO_CONF["cy50_sina"])
+    dv = em_kline(RATIO_CONF["div_secid"])
+    if not cy or not dv:
+        return None
+    dmap = dict(dv)
+    ratios = [(d, c / dmap[d]) for d, c in cy if d in dmap]
+    if not ratios:
+        return None
+    cur_date, cur_ratio = ratios[-1]
+    win = ratios[-RATIO_CONF["hist_days"]:]
+    pct = sum(1 for _, x in win if x <= cur_ratio) / len(win) * 100.0
+
+    if cur_ratio >= RATIO_CONF["switch_high"]:
+        zone = "高区"
+    elif cur_ratio <= RATIO_CONF["buy_low"]:
+        zone = "低区"
+    else:
+        zone = "中间区"
+
+    ladders = [(lv, (lv / cur_ratio - 1) * 100.0) for lv in RATIO_CONF["ladders"]]
+    return {"date": cur_date, "ratio": cur_ratio, "pct": pct,
+            "zone": zone, "ladders": ladders}
+
+
+# ---------------- 右侧企稳指标 ----------------
 def ma(vals, n):
     if len(vals) < n:
         return None
@@ -132,22 +195,32 @@ def evaluate(rows):
     }
 
     return {
-        "date": last["date"],
-        "close": today_close,
+        "date": last["date"], "close": today_close,
         "chg_pct": (today_close / prev_close - 1) * 100 if prev_close else 0.0,
         "ma5": m5, "ma20": m20, "ma60": m60,
-        "low20": low20, "low60": low60,
-        "vol_ratio": vol_ratio,
-        "sig": sig,
+        "low20": low20, "low60": low60, "vol_ratio": vol_ratio, "sig": sig,
     }
 
 
-def verdict(sig):
+def right_verdict(sig):
     if sig.get("站上MA60") and sig.get("MA20>MA60"):
-        return "🟢 企稳确认 · 可加仓"
+        return "🟢 企稳确认"
     if sig.get(f"MA20连续{CONF['ma_confirm_days']}日不回破") or sig.get("站上MA20"):
-        return "🟡 第一层触发 · 可轻仓试多"
-    return "🔴 左侧观察区 · 未企稳"
+        return "🟡 第一层触发"
+    return "🔴 左侧观察区"
+
+
+def combined_verdict(sig, ratio):
+    if ratio:
+        z = ratio["zone"]
+        if z == "高区":
+            return "🔁 比值高区 → 换红利低波"
+        if z == "低区":
+            if sig.get("站上MA60") or sig.get(f"MA20连续{CONF['ma_confirm_days']}日不回破"):
+                return "🟢 低区+右侧确认 → 加仓创业板50"
+            return "🟡 低区但右侧未确认 → 轻仓阶梯试探"
+        return "🔴 中间区 → 持币等待（等比值进低区或右侧企稳）"
+    return right_verdict(sig)
 
 
 # ---------------- 组装消息 ----------------
@@ -157,34 +230,42 @@ def fmt(v, nd=2, dash="—"):
     return f"{v:.{nd}f}"
 
 
-def build_message(r, zt, zt_lb, dtc, ud):
+def build_message(r, ratio, zt, zt_lb, dtc, ud):
     c = r["close"]
     sig = r["sig"]
     L = []
-    L.append(f"**📊 创业板指企稳检测 · {r['date']}**")
+    L.append(f"**📊 创业板每日信号 · {r['date']}**")
     L.append("")
-    L.append(f"收盘 **<font color=\"info\">{c:.2f}</font>**（{r['chg_pct']:+.2f}%）")
-    L.append("")
-    L.append("**均线**：MA5 {} / MA20 {} / MA60 {}".format(fmt(r["ma5"]), fmt(r["ma20"]), fmt(r["ma60"])))
-    L.append("距MA20 {}% · 距MA60 {}% · 距20日低点 {}%".format(
+    L.append(f"创业板指 **<font color=\"info\">{c:.2f}</font>**（{r['chg_pct']:+.2f}%）")
+    L.append("MA20 {} / MA60 {}（距 {}% / {}%）".format(
+        fmt(r["ma20"]), fmt(r["ma60"]),
         fmt((c / r["ma20"] - 1) * 100 if r["ma20"] else None, 1),
-        fmt((c / r["ma60"] - 1) * 100 if r["ma60"] else None, 1),
-        fmt((c / r["low20"] - 1) * 100 if r["low20"] else None, 1)))
+        fmt((c / r["ma60"] - 1) * 100 if r["ma60"] else None, 1)))
     L.append("")
-    L.append("**价格 / 量能信号**")
-    for k, ok in sig.items():
-        L.append("{} {}".format("✅" if ok else "❌", k))
+    L.append("**右侧企稳**：{}".format(right_verdict(sig)))
+    marks = "".join("✅" if ok else "❌" for ok in sig.values())
+    L.append("{}".format(marks))
     if r["vol_ratio"] is not None:
-        L.append("量能比(今/5日均) = {:.2f}x".format(r["vol_ratio"]))
+        L.append("量能比 {:.2f}x".format(r["vol_ratio"]))
     L.append("")
-    L.append("**市场情绪**")
+    if ratio:
+        lv_str = " / ".join(f"{lv:.2f}" for lv, _ in ratio["ladders"])
+        need_str = " / ".join(f"{nd:.1f}%" for _, nd in ratio["ladders"])
+        L.append("**风格轮动比值**：{} · 近{}日分位 {:.1f}%".format(
+            ratio["zone"], RATIO_CONF["hist_days"], ratio["pct"]))
+        L.append("创业板50/红利低波100 = **{:.4f}**".format(ratio["ratio"]))
+        L.append("阶梯 {}（还需跌 {}）".format(lv_str, need_str))
+        L.append("破 {} 换红利低波".format(RATIO_CONF["switch_high"]))
+    else:
+        L.append("**风格轮动比值**：数据获取失败")
+    L.append("")
     L.append("涨停 **{}** / 跌停 **{}** / 最高 **{}** 板".format(zt, dtc, zt_lb))
     if ud:
-        L.append("涨跌家数：{} 涨 / {} 跌 / {} 平".format(ud["up"], ud["down"], ud["flat"]))
+        L.append("涨跌家数：{} 涨 / {} 跌".format(ud["up"], ud["down"]))
     L.append("")
-    L.append("**综合判定：{}**".format(verdict(sig)))
+    L.append("**综合：{}**".format(combined_verdict(sig, ratio)))
     L.append("")
-    L.append("> 失效条件：收盘跌破20日低点则撤。数据源：腾讯K线 + 东财涨跌停池（公开接口）。")
+    L.append("> 失效：创业板指收盘跌破20日低点 {} 则撤。数据：腾讯+东财公开接口。".format(fmt(r["low20"])))
     return "\n".join(L)
 
 
@@ -214,16 +295,15 @@ def main():
     try:
         rows = fetch_kline()
     except Exception as e:
-        print("[error] 拉取K线失败：", e)
+        print("[error] 拉取创业板指K线失败：", e)
         sys.exit(1)
-
     if not rows:
         print("[error] K线为空")
         sys.exit(1)
 
     r = evaluate(rows)
     if r["date"] != today:
-        print("[warn] 最新K线日期 {} != 今日 {}（休市或数据未更新）".format(r["date"], today))
+        print("[warn] 最新K线日期 {} != 今日 {}（休市或未更新）".format(r["date"], today))
 
     date8 = r["date"].replace("-", "")
     zt = zt_lb = dtc = 0
@@ -236,9 +316,14 @@ def main():
     except Exception as e:
         print("[warn] 跌停池失败：", e)
 
-    ud = fetch_up_down_count()
+    try:
+        ratio = fetch_ratio()
+    except Exception as e:
+        print("[warn] 比值轮动失败：", e)
+        ratio = None
 
-    msg = build_message(r, zt, zt_lb, dtc, ud)
+    ud = fetch_up_down_count()
+    msg = build_message(r, ratio, zt, zt_lb, dtc, ud)
     send_wecom(msg)
 
 

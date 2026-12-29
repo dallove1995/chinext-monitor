@@ -136,8 +136,18 @@ def fetch_up_down_count():
 
 # ---------------- 风格轮动比值 ----------------
 def fetch_ratio():
-    cy = sina_kline(RATIO_CONF["cy50_sina"])
-    dv = em_kline(RATIO_CONF["div_secid"])
+    try:
+        cy = sina_kline(RATIO_CONF["cy50_sina"])
+        print("[ratio] 新浪创业板50 OK rows={}".format(len(cy)))
+    except Exception as e:
+        cy = []
+        print("[ratio] 新浪创业板50 失败: {}".format(e))
+    try:
+        dv = em_kline(RATIO_CONF["div_secid"])
+        print("[ratio] 东财红利低波100 OK rows={}".format(len(dv)))
+    except Exception as e:
+        dv = []
+        print("[ratio] 东财红利低波100 失败: {}".format(e))
     if not cy or not dv:
         return None
     dmap = dict(dv)

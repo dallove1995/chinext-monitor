@@ -24,8 +24,17 @@ jobs:
         run: pip install akshare
         continue-on-error: true
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Hithink Finance CLI
+        run: npm install -g @hithink-tech/hithink-finance-cli@0.2.12
+
       - name: Run daily check
         env:
           WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+          HITHINK_FINANCE_API_KEY: ${{ secrets.HITHINK_FINANCE_API_KEY }}
           TZ: Asia/Shanghai
         run: python3 check_chinext.py

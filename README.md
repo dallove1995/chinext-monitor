@@ -40,6 +40,7 @@ requirements.txt            # 可选：akshare（涨跌家数）
 3. GitHub 仓库 → **Settings → Secrets and variables → Actions → New repository secret**：
    - Name 填 `WECOM_WEBHOOK`
    - Secret 填上一步的 Webhook 完整地址
+   - Name 填 `HITHINK_FINANCE_API_KEY`，Secret 填同花顺金融数据 API Key（https://fuyao.aicubes.cn/admin/）
 4. 默认已开启定时（北京时间工作日 16:30）。也可在 **Actions** 页手动点
    **Run workflow** 立即测试一次。
 
@@ -58,4 +59,5 @@ WECOM_WEBHOOK=https://qyapi.weixin.qq.com/... python3 check_chinext.py   # 真�
 - `CONF`：创业板指右侧信号（放量倍数、MA 确认天数、涨跌停健康线）
 - `RATIO_CONF`：比值轮动（买入档 0.17/0.15/0.13、换红利阈值 0.28、分位窗口 1500 日）
 
-> 数据源：创业板指走腾讯、创业板50 走新浪、红利低波100 走东财（该指数仅东财有），均免鉴权。
+> 数据源：创业板指/创业板50 走同花顺金融数据 API（`hithink-finance` CLI，失败自动回退腾讯/新浪）；红利低波100 走东财（该指数同花顺 API 未覆盖）。
+> 同花顺指数历史接口只提供近 5 个自然年，比值分位窗口实际约 1200 个交易日（不是 1500），消息里会显示实际窗口。

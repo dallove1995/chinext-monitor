@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 创业板每日信号（企稳 + 风格轮动比值）-> 企业微信群机器人推送
-数据源：腾讯K线（创业板指）+ 东方财富K线（创业板50/红利低波100）+ 东财涨跌停池
+数据源：同花顺金融数据 API（创业板指/创业板50，失败回退腾讯/新浪）+ 东财（红利低波100/涨跌停池）
 用法：
   WECOM_WEBHOOK=<webhook> python3 check_chinext.py   # 真实推送
   python3 check_chinext.py                            # dry-run
@@ -13,6 +13,7 @@ import sys
 import json
 import datetime as dt
 import time
+import subprocess
 import urllib.request
 
 WEBHOOK = os.environ.get("WECOM_WEBHOOK", "").strip()
@@ -56,8 +57,42 @@ def http_get(url, referer=None, timeout=20, retries=4):
     raise last_err
 
 
-# ---------------- 腾讯K线（创业板指） ----------------
+# ---------------- 同花顺 Financial-API ----------------
+def hithink_history(thscode, years=4):
+    """取同花顺指数日线历史（需已安装 hithink-finance CLI 并配置 API Key）"""
+    tz = dt.timezone(dt.timedelta(hours=8))
+    now = dt.datetime.now(tz)
+    start = dt.datetime(now.year - years, 1, 1, tzinfo=tz)
+    end = now + dt.timedelta(days=1)
+    cmd = ["hithink-finance", "index", "history", "--thscode", thscode,
+           "--start-ms", str(int(start.timestamp() * 1000)),
+           "--end-ms", str(int(end.timestamp() * 1000)), "--format", "json"]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+    if proc.returncode != 0:
+        raise Exception("hithink CLI exit {}: {}".format(
+            proc.returncode, (proc.stderr or proc.stdout or "")[:200]))
+    j = json.loads(proc.stdout)
+    if not j.get("ok"):
+        raise Exception("hithink error: {}".format((j.get("error") or {}).get("message")))
+    items = (j.get("data") or {}).get("item") or []
+    rows = []
+    for it in items:
+        d = dt.datetime.fromtimestamp(it["date_ms"] / 1000.0, tz=tz).strftime("%Y-%m-%d")
+        rows.append({"date": d, "open": it["open_price"], "high": it["high_price"],
+                     "low": it["low_price"], "close": it["close_price"], "vol": it["volume"]})
+    rows.sort(key=lambda x: x["date"])
+    return rows
+
+
+# ---------------- 腾讯K线（创业板指，备用） ----------------
 def fetch_kline():
+    try:
+        rows = hithink_history("399006.SZ")
+        if rows:
+            print("[kline] 同花顺创业板指 OK rows={}".format(len(rows)))
+            return rows[-CONF["kline_count"]:]
+    except Exception as e:
+        print("[kline] 同花顺创业板指失败，回退腾讯: {}".format(e))
     code = CONF["code"]
     url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
            f"?param={code},day,,,{CONF['kline_count']},qfq")
@@ -146,11 +181,17 @@ def fetch_up_down_count():
 # ---------------- 风格轮动比值 ----------------
 def fetch_ratio():
     try:
-        cy = sina_kline(RATIO_CONF["cy50_sina"])
-        print("[ratio] 新浪创业板50 OK rows={}".format(len(cy)))
+        cy_rows = hithink_history("399673.SZ")
+        cy = [(r["date"], r["close"]) for r in cy_rows]
+        print("[ratio] 同花顺创业板50 OK rows={}".format(len(cy)))
     except Exception as e:
-        cy = []
-        print("[ratio] 新浪创业板50 失败: {}".format(e))
+        print("[ratio] 同花顺创业板50 失败，回退新浪: {}".format(e))
+        try:
+            cy = sina_kline(RATIO_CONF["cy50_sina"])
+            print("[ratio] 新浪创业板50 OK rows={}".format(len(cy)))
+        except Exception as e2:
+            cy = []
+            print("[ratio] 新浪创业板50 失败: {}".format(e2))
     try:
         dv = em_kline(RATIO_CONF["div_secid"])
         print("[ratio] 东财红利低波100 OK rows={}".format(len(dv)))
@@ -174,9 +215,9 @@ def fetch_ratio():
     else:
         zone = "中间区"
 
-    ladders = [(lv, (lv / cur_ratio - 1) * 100.0) for lv in RATIO_CONF["ladders"]]
+    ladders = [(lv, (1 - lv / cur_ratio) * 100.0) for lv in RATIO_CONF["ladders"]]
     return {"date": cur_date, "ratio": cur_ratio, "pct": pct,
-            "zone": zone, "ladders": ladders}
+            "zone": zone, "ladders": ladders, "window": len(win)}
 
 
 # ---------------- 右侧企稳指标 ----------------
@@ -271,7 +312,7 @@ def build_message(r, ratio, zt, zt_lb, dtc, ud):
         lv_str = " / ".join(f"{lv:.2f}" for lv, _ in ratio["ladders"])
         need_str = " / ".join(f"{nd:.1f}%" for _, nd in ratio["ladders"])
         L.append("**风格轮动比值**：{} · 近{}日分位 {:.1f}%".format(
-            ratio["zone"], RATIO_CONF["hist_days"], ratio["pct"]))
+            ratio["zone"], ratio.get("window", RATIO_CONF["hist_days"]), ratio["pct"]))
         L.append("创业板50/红利低波100 = **{:.4f}**".format(ratio["ratio"]))
         L.append("阶梯 {}（还需跌 {}）".format(lv_str, need_str))
         L.append("破 {} 换红利低波".format(RATIO_CONF["switch_high"]))
@@ -284,7 +325,7 @@ def build_message(r, ratio, zt, zt_lb, dtc, ud):
     L.append("")
     L.append("**综合：{}**".format(combined_verdict(sig, ratio)))
     L.append("")
-    L.append("> 失效：创业板指收盘跌破20日低点 {} 则撤。数据：腾讯+东财公开接口。".format(fmt(r["low20"])))
+    L.append("> 失效：创业板指收盘跌破20日低点 {} 则撤。数据：同花顺金融数据 API + 东财（红利低波100）。".format(fmt(r["low20"])))
     return "\n".join(L)
 
 
